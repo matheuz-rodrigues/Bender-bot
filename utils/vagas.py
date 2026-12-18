@@ -19,6 +19,7 @@ from discord.ext import tasks
 
 from bot_instance import bot
 from utils.freelas import DONOS, _salvar_json, CONFIG_PATH, config
+from utils.memoria import liberar
 from utils.vaga_match import avaliar, normaliza
 from utils.vagas_fontes import CFG, FONTES, titulo_serve
 
@@ -148,6 +149,8 @@ async def _processar(fonte):
 
     # melhores primeiro; no LinkedIn, empate desempata por menos candidatos
     boas.sort(key=lambda x: (-x[1]["aderencia"], x[0]["candidatos"] if x[0]["candidatos"] is not None else 9999))
+    vagas = None
+    liberar()  # devolve ao sistema o que a busca usou (limite de RAM da Discloud)
     for v, a in boas:
         await canal.send(embed=montar_card(v, a), view=VagaView())
         await asyncio.sleep(1)

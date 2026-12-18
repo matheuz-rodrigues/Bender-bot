@@ -141,6 +141,23 @@ def _get(url, params=None, json_=False, tentativas=3, headers=None):
     raise requests.HTTPError("HTTP 429 (limite persistente)")
 
 
+def _itens_rss(url):
+    """Itera os <item> de um RSS lendo em fluxo, sem montar a árvore inteira na memória.
+
+    O feed de full stack do We Work Remotely passa de 4 MB; com r.text + .encode() + ET.fromstring
+    ele chegava a ~30 MB de pico, um terço do limite de RAM do bot na Discloud.
+    """
+    with requests.get(url, timeout=30, stream=True,
+                      headers={"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"}) as r:
+        if not r.ok:
+            raise requests.HTTPError(f"HTTP {r.status_code}")
+        r.raw.decode_content = True  # descompacta gzip
+        for _, elem in ET.iterparse(r.raw, events=("end",)):
+            if elem.tag == "item":
+                yield elem
+                elem.clear()
+
+
 def _limpa(txt):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", txt or "")).replace("\xa0", " ")).strip()
 
@@ -763,8 +780,7 @@ def coletar_wwr(ja_vistos):
     vagas = []
     for cat in ("remote-full-stack-programming-jobs", "remote-back-end-programming-jobs",
                 "remote-front-end-programming-jobs"):
-        raiz = ET.fromstring(_get(f"https://weworkremotely.com/categories/{cat}.rss").encode())
-        for item in raiz.iter("item"):
+        for item in _itens_rss(f"https://weworkremotely.com/categories/{cat}.rss"):
             url = (item.findtext("link") or "").strip()
             bruto = item.findtext("title") or ""
             empresa, _, titulo = bruto.partition(": ")

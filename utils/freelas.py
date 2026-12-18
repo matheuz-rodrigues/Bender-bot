@@ -23,6 +23,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 from bot_instance import bot
+from utils.memoria import liberar
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(BASE_DIR, "freelas_config.json")
@@ -470,6 +471,7 @@ async def radar():
     indice = estado["proximo_grupo"] % len(config["grupos"])
     estado["proximo_grupo"] = indice + 1
     await checar_grupo(indice)
+    liberar()  # limite de RAM da Discloud
 
 
 @radar.before_loop
