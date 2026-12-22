@@ -1,9 +1,12 @@
 """Liga/desliga a máquina de desenvolvimento (EC2 proapp-dev).
 
-Comandos: .ligar, .desligar, .status (apelido .maquina) e /ligar, /desligar, /status.
+Comandos: .ligar, .desligar, .status (apelido .maquina) e /ligar, /desligar, /status, /codigo.
+
+Se o login do Claude venceu, a EC2 (serviço proapp-claude-login) publica o link de login no
+Parameter Store; o Bender manda o link em particular e devolve o código com /codigo.
 
 Só o criador pode usar. A credencial AWS (usuário IAM bender-ec2) só consegue ligar,
-desligar e consultar essa instância. Chamadas à API da AWS assinadas na mão (SigV4),
+desligar e consultar essa instância, ler o status do login e gravar o código. Chamadas à API da AWS assinadas na mão (SigV4),
 sem boto3, para não pesar na RAM da Discloud.
 """
 
@@ -11,12 +14,15 @@ import asyncio
 import datetime
 import hashlib
 import hmac
+import json
 import re
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 
 import discord
 import requests
+from discord import app_commands
 
 from bot_instance import bot
 from settings import AWS_EC2_KEY_ID, AWS_EC2_SECRET, AWS_EC2_REGION, AWS_EC2_INSTANCE
@@ -69,6 +75,100 @@ def _chamar_ec2(acao, **params):
         erro = ET.fromstring(r.text).find(".//{*}Message") if r.text.startswith("<") else None
         raise RuntimeError(erro.text if erro is not None else f"HTTP {r.status_code}")
     return ET.fromstring(r.text)
+
+
+def _chamar_ssm(acao, **corpo):
+    """Chama a API JSON do SSM (Parameter Store). Devolve None se o parâmetro não existe."""
+    host = f"ssm.{AWS_EC2_REGION}.amazonaws.com"
+    dados = json.dumps(corpo).encode()
+    alvo = f"AmazonSSM.{acao}"
+    agora = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = agora.strftime("%Y%m%dT%H%M%SZ")
+    dia = agora.strftime("%Y%m%d")
+    tipo = "application/x-amz-json-1.1"
+
+    assinados = "content-type;host;x-amz-date;x-amz-target"
+    cabecalhos = f"content-type:{tipo}\nhost:{host}\nx-amz-date:{amz_date}\nx-amz-target:{alvo}\n"
+    requisicao = "\n".join(["POST", "/", "", cabecalhos, assinados, hashlib.sha256(dados).hexdigest()])
+    escopo = f"{dia}/{AWS_EC2_REGION}/ssm/aws4_request"
+    a_assinar = "\n".join(
+        ["AWS4-HMAC-SHA256", amz_date, escopo, hashlib.sha256(requisicao.encode()).hexdigest()]
+    )
+    chave = _h(_h(_h(_h(f"AWS4{AWS_EC2_SECRET}".encode(), dia), AWS_EC2_REGION), "ssm"), "aws4_request")
+    assinatura = hmac.new(chave, a_assinar.encode(), hashlib.sha256).hexdigest()
+
+    r = requests.post(
+        f"https://{host}/",
+        data=dados,
+        headers={
+            "Content-Type": tipo,
+            "x-amz-date": amz_date,
+            "x-amz-target": alvo,
+            "Authorization": f"AWS4-HMAC-SHA256 Credential={AWS_EC2_KEY_ID}/{escopo}, "
+            f"SignedHeaders={assinados}, Signature={assinatura}",
+        },
+        timeout=20,
+    )
+    if r.status_code != 200:
+        if "ParameterNotFound" in r.text:
+            return None
+        raise RuntimeError(f"SSM HTTP {r.status_code}: {r.text[:200]}")
+    return r.json()
+
+
+# Contas vigiadas na EC2 (mesmos nomes do CONTAS em /usr/local/bin/proapp-claude-login).
+# A conta 1 está desativada por enquanto; para religar, inclua "conta1": "conta 1" aqui e lá.
+CONTAS_CLAUDE = {"conta2": "conta 2 (Proapp)"}
+PREFIXO_LOGIN = "/proapp-dev/claude-login"
+
+
+def _status_login(conta):
+    """Último status publicado pela EC2: {"estado": "conectado"|"link"|"erro", "em": epoch, ...} ou None."""
+    r = _chamar_ssm("GetParameter", Name=f"{PREFIXO_LOGIN}/{conta}/status")
+    return json.loads(r["Parameter"]["Value"]) if r else None
+
+
+def _gravar_codigo(conta, codigo):
+    _chamar_ssm("PutParameter", Name=f"{PREFIXO_LOGIN}/{conta}/codigo", Value=codigo, Type="String", Overwrite=True)
+
+
+def _texto_login(conta, s):
+    nome = CONTAS_CLAUDE[conta]
+    if s["estado"] == "conectado":
+        return f"✅ Claude da {nome} logado. A sessão **proapp-dev** já deve aparecer em Code → Remote Control."
+    if s["estado"] == "link":
+        aviso = f"⚠️ {s['aviso']}\n" if s.get("aviso") else ""
+        return (
+            f"{aviso}🔑 O login do Claude da **{nome}** venceu. [Clique aqui para autorizar]({s['link']}), "
+            "entre com a conta certa, copie o código e mande `/codigo`."
+        )
+    return f"❌ Claude da {nome}: {s.get('aviso') or 'erro desconhecido'}."
+
+
+async def _esperar_status(conta, desde, segundos):
+    """Espera a EC2 publicar um status mais novo que `desde` (epoch)."""
+    limite = time.monotonic() + segundos
+    while time.monotonic() < limite:
+        s = await _em_thread(_status_login, conta)
+        if s and s["em"] >= desde:
+            return s
+        await asyncio.sleep(5)
+    return None
+
+
+async def _avisar_login(privado, desde, segundos):
+    """Manda em particular a situação do login de cada conta."""
+    async def uma(conta):
+        try:
+            s = await _esperar_status(conta, desde, segundos)
+            texto = _texto_login(conta, s) if s else (
+                f"❓ A máquina não informou o login do Claude da {CONTAS_CLAUDE[conta]}."
+            )
+        except Exception as e:
+            texto = f"Não consegui conferir o login do Claude: `{e}`"
+        await privado(texto)
+
+    await asyncio.gather(*(uma(conta) for conta in CONTAS_CLAUDE))
 
 
 def _estado():
@@ -170,11 +270,15 @@ async def _status(enviar):
         await enviar(f"A AWS me ignorou: `{e}`")
 
 
-async def _ligar(enviar):
+async def _ligar(enviar, privado):
     try:
+        inicio = int(time.time())
         estado = await _em_thread(_estado)
         if estado in ("running", "pending"):
             await enviar(f"Já tá {ESTADOS[estado]}, gênio. Abre o app do Claude e vai trabalhar.")
+            ligada_em = (await _em_thread(_detalhes))["ligada_em"].replace("Z", "+00:00")
+            desde = int(datetime.datetime.fromisoformat(ligada_em).timestamp())
+            await _avisar_login(privado, desde, 90)
             return
         if estado == "stopping":
             await enviar("Ela ainda tá desligando. Espera um minuto e manda ligar de novo.")
@@ -186,9 +290,10 @@ async def _ligar(enviar):
             estado = await _em_thread(_estado)
             if estado == "running":
                 await msg.edit(
-                    content="🟢 proapp-dev ligada. Em ~1 min a sessão **proapp-dev** aparece no app do Claude "
-                    "(Code → Remote Control). Desliga sozinha após 30 min parada."
+                    content="🟢 proapp-dev ligada. Conferindo o login do Claude (~1 min)... "
+                    "Desliga sozinha após 30 min parada."
                 )
+                await _avisar_login(privado, inicio, 180)
                 return
         await msg.edit(content=f"Demorou demais. Estado atual: {ESTADOS.get(estado, estado)}")
     except Exception as e:
@@ -228,7 +333,7 @@ async def status(ctx):
 @bot.command(name="ligar")
 async def ligar(ctx):
     if await _pode_usar(ctx):
-        await _ligar(ctx.send)
+        await _ligar(ctx.send, ctx.author.send)  # link do login vai por DM
 
 
 @bot.command(name="desligar")
@@ -239,7 +344,7 @@ async def desligar(ctx):
 
 # --- comandos de barra: /ligar | /desligar | /status ---
 
-async def _slash_pode_usar(interaction):
+async def _slash_pode_usar(interaction, so_eu=False):
     """Recusa quem não é o criador (resposta só ele vê) e já 'segura' a interação (AWS pode passar de 3 s)."""
     if interaction.user.id != CRIADOR_ID:
         await interaction.response.send_message(MSG_NAO_E_CRIADOR, ephemeral=True)
@@ -247,20 +352,20 @@ async def _slash_pode_usar(interaction):
     if faltando := _faltando():
         await interaction.response.send_message(_msg_sem_config(faltando), ephemeral=True)
         return False
-    await interaction.response.defer(thinking=True)
+    await interaction.response.defer(thinking=True, ephemeral=so_eu)
     return True
 
 
-def _enviar_slash(interaction):
+def _enviar_slash(interaction, so_eu=False):
     async def enviar(texto):
-        return await interaction.followup.send(texto, wait=True)
+        return await interaction.followup.send(texto, wait=True, ephemeral=so_eu)
     return enviar
 
 
 @bot.tree.command(name="ligar", description="Liga a máquina proapp-dev (só o criador)")
 async def slash_ligar(interaction: discord.Interaction):
     if await _slash_pode_usar(interaction):
-        await _ligar(_enviar_slash(interaction))
+        await _ligar(_enviar_slash(interaction), _enviar_slash(interaction, so_eu=True))
 
 
 @bot.tree.command(name="desligar", description="Desliga a máquina proapp-dev (só o criador)")
@@ -273,3 +378,26 @@ async def slash_desligar(interaction: discord.Interaction):
 async def slash_status(interaction: discord.Interaction):
     if await _slash_pode_usar(interaction):
         await _status(_enviar_slash(interaction))
+
+
+@bot.tree.command(name="codigo", description="Envia à proapp-dev o código de login do Claude (só o criador)")
+@app_commands.describe(codigo="Código mostrado depois de autorizar", conta="Conta do Claude")
+@app_commands.choices(conta=[app_commands.Choice(name=n, value=c) for c, n in CONTAS_CLAUDE.items()])
+async def slash_codigo(interaction: discord.Interaction, codigo: str, conta: str = next(iter(CONTAS_CLAUDE))):
+    if not await _slash_pode_usar(interaction, so_eu=True):
+        return
+    enviar = _enviar_slash(interaction, so_eu=True)
+    codigo = codigo.strip().strip("`")
+    if not re.fullmatch(r"[A-Za-z0-9_\-.~#=+/%]{10,1000}", codigo):
+        await enviar("Isso não parece o código do Claude. Copia ele inteiro.")
+        return
+    try:
+        s = await _em_thread(_status_login, conta)
+        if not s or s["estado"] != "link":
+            await enviar("A máquina não está esperando código. Manda `/ligar` para conferir o login.")
+            return
+        await _em_thread(_gravar_codigo, conta, codigo)
+        novo = await _esperar_status(conta, s["em"] + 1, 150)
+        await enviar(_texto_login(conta, novo) if novo else "A máquina não respondeu. Confere com `/status` se ela está ligada.")
+    except Exception as e:
+        await enviar(f"Não consegui enviar o código: `{e}`")
