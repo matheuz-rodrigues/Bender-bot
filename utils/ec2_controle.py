@@ -145,6 +145,31 @@ def _texto_login(conta, s):
     return f"❌ Claude da {nome}: {s.get('aviso') or 'erro desconhecido'}."
 
 
+def _linha_login(conta, s, agora=None):
+    """Linha do /status sobre o login. Sem o link: essa resposta aparece para o canal todo."""
+    agora = agora or time.time()
+    prefixo = f"🔑 Claude {CONTAS_CLAUDE[conta]}: "
+    vence = (s or {}).get("vence")
+    if not s:
+        return prefixo + "sem informação de login"
+    if s["estado"] == "link" or (vence and vence <= agora):
+        return prefixo + "**login vencido**, mande `/ligar` para receber o link"
+    if s["estado"] == "erro":
+        return prefixo + (s.get("aviso") or "erro desconhecido")
+    return prefixo + (f"logado, vence <t:{vence}:d> (<t:{vence}:R>)" if vence else "logado")
+
+
+async def _linhas_login():
+    async def uma(conta):
+        try:
+            return _linha_login(conta, await _em_thread(_status_login, conta))
+        except Exception as e:  # o login não pode esconder o status da máquina
+            print(f"[ec2] status do login ({conta}): {e}")
+            return f"🔑 Claude {CONTAS_CLAUDE[conta]}: não consegui conferir o login"
+
+    return "\n".join(await asyncio.gather(*(uma(conta) for conta in CONTAS_CLAUDE)))
+
+
 async def _esperar_status(conta, desde, segundos):
     """Espera a EC2 publicar um status mais novo que `desde` (epoch)."""
     limite = time.monotonic() + segundos
@@ -265,7 +290,8 @@ MSG_NAO_E_CRIADOR = "Essa máquina é do meu criador, saco de carne. Tira a mão
 
 async def _status(enviar):
     try:
-        await enviar(_texto_status(await _em_thread(_detalhes)))
+        detalhes, login = await asyncio.gather(_em_thread(_detalhes), _linhas_login())
+        await enviar(f"{_texto_status(detalhes)}\n{login}")
     except Exception as e:
         await enviar(f"A AWS me ignorou: `{e}`")
 
