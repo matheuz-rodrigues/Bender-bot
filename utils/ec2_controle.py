@@ -1,6 +1,9 @@
 """Liga/desliga a máquina de desenvolvimento (EC2 proapp-dev).
 
-Comandos: .ligar, .desligar, .status (apelido .maquina) e /ligar, /desligar, /status, /codigo.
+Comandos: .ligar, .desligar, .status (apelido .maquina), .tarefas e /ligar, /desligar, /status, /codigo, /tarefas.
+
+/tarefas liga a máquina e pede a sessão "Tarefas Linear" do Claude (serviço proapp-tarefas na EC2),
+que pega os cards do cycle atual e conversa pelo app do Claude.
 
 Se o login do Claude venceu, a EC2 (serviço proapp-claude-login) publica o link de login no
 Parameter Store; o Bender manda o link em particular e devolve o código com /codigo.
@@ -196,6 +199,55 @@ async def _avisar_login(privado, desde, segundos):
     await asyncio.gather(*(uma(conta) for conta in CONTAS_CLAUDE))
 
 
+# --- /tarefas: a EC2 (serviço proapp-tarefas) lê o pedido e abre a sessão "Tarefas Linear" ---
+CONTA_TAREFAS = "conta2"
+
+
+def _pedir_tarefas(em):
+    _chamar_ssm("PutParameter", Name=f"{PREFIXO_LOGIN}/{CONTA_TAREFAS}/tarefas-pedido",
+                Value=json.dumps({"em": em}), Type="String", Overwrite=True)
+
+
+def _status_tarefas():
+    r = _chamar_ssm("GetParameter", Name=f"{PREFIXO_LOGIN}/{CONTA_TAREFAS}/tarefas-status")
+    return json.loads(r["Parameter"]["Value"]) if r else None
+
+
+def _texto_tarefas(s):
+    if s["estado"] == "iniciada":
+        return "🤖 Sessão **Tarefas Linear** aberta. Abre o app do Claude (Code) que eu já tô listando teus cards."
+    if s["estado"] == "ja_rodando":
+        return "🤖 A sessão **Tarefas Linear** já tava aberta. Vai lá no app do Claude responder, preguiçoso."
+    if s["estado"] == "esperando_login":
+        return "🔑 A sessão das tarefas tá esperando o login do Claude: usa o link que eu te mandei e o `/codigo`."
+    return f"❌ Tarefas: {s.get('aviso') or 'erro desconhecido'}"
+
+
+async def _esperar_tarefas(privado, desde, segundos=40 * 60):
+    """Repassa cada estado novo que a EC2 publicar, até a sessão abrir ou dar erro."""
+    limite = time.monotonic() + segundos
+    ultimo = None
+    while time.monotonic() < limite:
+        s = await _em_thread(_status_tarefas)
+        if s and s["em"] >= desde and s["estado"] != ultimo:
+            ultimo = s["estado"]
+            await privado(_texto_tarefas(s))
+            if ultimo != "esperando_login":
+                return
+        await asyncio.sleep(5)
+    await privado("❓ A máquina não abriu a sessão das tarefas. Confere com `/status`.")
+
+
+async def _tarefas(enviar, privado):
+    inicio = int(time.time())
+    try:
+        await _em_thread(_pedir_tarefas, inicio)  # antes de ligar: a EC2 lê o pedido assim que sobe
+    except Exception as e:
+        await enviar(f"Não consegui pedir as tarefas à máquina: `{e}`")
+        return
+    await asyncio.gather(_ligar(enviar, privado), _esperar_tarefas(privado, inicio))
+
+
 def _estado():
     xml = _chamar_ec2("DescribeInstances", **{"InstanceId.1": AWS_EC2_INSTANCE})
     return xml.find(".//{*}instanceState/{*}name").text
@@ -362,6 +414,12 @@ async def ligar(ctx):
         await _ligar(ctx.send, ctx.author.send)  # link do login vai por DM
 
 
+
+@bot.command(name="tarefas")
+async def tarefas(ctx):
+    if await _pode_usar(ctx):
+        await _tarefas(ctx.send, ctx.author.send)
+
 @bot.command(name="desligar")
 async def desligar(ctx):
     if await _pode_usar(ctx):
@@ -393,6 +451,12 @@ async def slash_ligar(interaction: discord.Interaction):
     if await _slash_pode_usar(interaction):
         await _ligar(_enviar_slash(interaction), _enviar_slash(interaction, so_eu=True))
 
+
+
+@bot.tree.command(name="tarefas", description="Liga a proapp-dev e abre o Claude nos teus cards do Linear (só o criador)")
+async def slash_tarefas(interaction: discord.Interaction):
+    if await _slash_pode_usar(interaction):
+        await _tarefas(_enviar_slash(interaction), _enviar_slash(interaction, so_eu=True))
 
 @bot.tree.command(name="desligar", description="Desliga a máquina proapp-dev (só o criador)")
 async def slash_desligar(interaction: discord.Interaction):
